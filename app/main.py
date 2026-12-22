@@ -1,6 +1,6 @@
 from typing import Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from app import ledger
@@ -58,15 +58,26 @@ def statement(
 
 
 @app.post("/transfers", status_code=201)
-def create_transfer(body: TransferIn):
+def create_transfer(
+    body: TransferIn,
+    response: Response,
+    idempotency_key: Optional[str] = Header(default=None, max_length=255),
+):
     try:
-        tid = ledger.transfer(body.from_account, body.to_account, body.amount)
+        tid, replayed = ledger.execute_transfer(
+            body.from_account, body.to_account, body.amount, idempotency_key
+        )
     except ledger.AccountNotFound:
         raise HTTPException(404, "account not found")
     except ledger.InsufficientFunds:
         raise HTTPException(422, "insufficient funds")
+    except ledger.IdempotencyKeyReuse:
+        raise HTTPException(409, "idempotency key was already used with a different request")
     except ValueError as e:
         raise HTTPException(400, str(e))
+    if replayed:
+        response.status_code = 200
+        response.headers["Idempotent-Replayed"] = "true"
     return {"transfer_id": tid}
 
 

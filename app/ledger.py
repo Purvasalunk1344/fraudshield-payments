@@ -1,4 +1,5 @@
 import time
+import hashlib
 from psycopg import errors
 from app.db import pool
 
@@ -13,15 +14,47 @@ class AccountNotFound(Exception):
 class TransferNotFound(Exception):
     pass
 
-def transfer(from_id: int, to_id: int, amount: int) -> int:
-    """Move `amount` paise from one account to another. All or nothing."""
+class IdempotencyKeyReuse(Exception):
+    pass
+
+def _fingerprint(from_id: int, to_id: int, amount: int) -> str:
+    return hashlib.sha256(f"{from_id}:{to_id}:{amount}".encode()).hexdigest()
+
+
+def execute_transfer(from_id: int, to_id: int, amount: int,
+                     idempotency_key: str | None = None) -> tuple[int, bool]:
+    """Returns (transfer_id, replayed). replayed=True means this key was already used."""
     if amount <= 0:
         raise ValueError("amount must be positive")
     if from_id == to_id:
         raise ValueError("cannot transfer to the same account")
 
-    with pool.connection() as conn:  # commits at the end, rolls back on error
-        # 1. Lock both accounts, always in ID order (prevents deadlock)
+    fingerprint = _fingerprint(from_id, to_id, amount)
+
+    with pool.connection() as conn:  # commits at the end, rolls back on any error
+        # 1. Claim the key. The UNIQUE constraint decides who is first.
+        #    With key=None this never conflicts (NULLs are all distinct).
+        row = conn.execute(
+            """INSERT INTO transfers (amount, idempotency_key, request_hash)
+               VALUES (%s, %s, %s)
+               ON CONFLICT (idempotency_key) DO NOTHING
+               RETURNING id""",
+            (amount, idempotency_key, fingerprint),
+        ).fetchone()
+
+        if row is None:
+            # Someone already used this key. Same request or a different one?
+            existing = conn.execute(
+                "SELECT id, request_hash FROM transfers WHERE idempotency_key = %s",
+                (idempotency_key,),
+            ).fetchone()
+            if existing[1] != fingerprint:
+                raise IdempotencyKeyReuse()
+            return existing[0], True
+
+        transfer_id = row[0]
+
+        # 2. Lock both accounts in ID order (same as Day 2)
         locked = conn.execute(
             "SELECT id FROM accounts WHERE id = ANY(%s) ORDER BY id FOR UPDATE",
             ([from_id, to_id],),
@@ -29,7 +62,7 @@ def transfer(from_id: int, to_id: int, amount: int) -> int:
         if len(locked) != 2:
             raise AccountNotFound()
 
-        # 2. Move the money (the CHECK constraint blocks overdrafts)
+        # 3. Move the money
         try:
             conn.execute(
                 "UPDATE accounts SET balance = balance - %s WHERE id = %s",
@@ -42,17 +75,19 @@ def transfer(from_id: int, to_id: int, amount: int) -> int:
             (amount, to_id),
         )
 
-        # 3. Write the permanent record: one transfer, two entries
-        transfer_id = conn.execute(
-            "INSERT INTO transfers (amount) VALUES (%s) RETURNING id", (amount,)
-        ).fetchone()[0]
+        # 4. Permanent record: two entries for the transfer row we already created
         conn.execute(
             "INSERT INTO ledger_entries (transfer_id, account_id, amount) "
             "VALUES (%s, %s, %s), (%s, %s, %s)",
             (transfer_id, from_id, -amount, transfer_id, to_id, amount),
         )
-    return transfer_id
+    return transfer_id, False
 
+
+def transfer(from_id: int, to_id: int, amount: int,
+             idempotency_key: str | None = None) -> int:
+    """Same as before (returns just the id), so seed, tests and demos keep working."""
+    return execute_transfer(from_id, to_id, amount, idempotency_key)[0]
 
 def naive_transfer(from_id: int, to_id: int, amount: int) -> int:
     """BROKEN ON PURPOSE. Reads balances, then writes stale values. Demo only."""
