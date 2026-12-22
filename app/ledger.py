@@ -10,6 +10,8 @@ class InsufficientFunds(Exception):
 class AccountNotFound(Exception):
     pass
 
+class TransferNotFound(Exception):
+    pass
 
 def transfer(from_id: int, to_id: int, amount: int) -> int:
     """Move `amount` paise from one account to another. All or nothing."""
@@ -111,3 +113,66 @@ def check_invariants() -> dict:
         and result["total_of_all_balances"] == 0
     )
     return result
+
+def create_account(name: str, kind: str) -> int:
+    with pool.connection() as conn:
+        return conn.execute(
+            "INSERT INTO accounts (name, kind) VALUES (%s, %s) RETURNING id",
+            (name, kind),
+        ).fetchone()[0]
+
+
+def get_balance(account_id: int) -> int:
+    with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT balance FROM accounts WHERE id = %s", (account_id,)
+        ).fetchone()
+    if not row:
+        raise AccountNotFound()
+    return row[0]
+
+
+def get_statement(account_id: int, limit: int = 20, before_id: int | None = None) -> dict:
+    """Newest entries first. Keyset pagination: pass the previous page's next_cursor as before_id."""
+    with pool.connection() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM accounts WHERE id = %s", (account_id,)
+        ).fetchone()
+        if not exists:
+            raise AccountNotFound()
+        rows = conn.execute(
+            """SELECT id, transfer_id, amount, created_at
+               FROM ledger_entries
+               WHERE account_id = %s AND (%s::bigint IS NULL OR id < %s)
+               ORDER BY id DESC
+               LIMIT %s""",
+            (account_id, before_id, before_id, limit + 1),  # fetch one extra to know if more exist
+        ).fetchall()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return {
+        "account_id": account_id,
+        "entries": [
+            {"entry_id": r[0], "transfer_id": r[1], "amount": r[2], "created_at": r[3]}
+            for r in rows
+        ],
+        "next_cursor": rows[-1][0] if has_more else None,
+    }
+
+
+def get_transfer(transfer_id: int) -> dict:
+    with pool.connection() as conn:
+        t = conn.execute(
+            "SELECT id, amount, status, created_at FROM transfers WHERE id = %s",
+            (transfer_id,),
+        ).fetchone()
+        if not t:
+            raise TransferNotFound()
+        entries = conn.execute(
+            "SELECT account_id, amount FROM ledger_entries WHERE transfer_id = %s ORDER BY id",
+            (transfer_id,),
+        ).fetchall()
+    return {
+        "id": t[0], "amount": t[1], "status": t[2], "created_at": t[3],
+        "entries": [{"account_id": e[0], "amount": e[1]} for e in entries],
+    }
