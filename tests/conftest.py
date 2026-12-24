@@ -18,7 +18,8 @@ def clean_db():
     """Empty every table before each test, so tests can't affect each other."""
     with pool.connection() as conn:
         conn.execute(
-            "TRUNCATE ledger_entries, transfers, accounts RESTART IDENTITY CASCADE"
+            "TRUNCATE payment_events, payments, ledger_entries, transfers, accounts "
+            "RESTART IDENTITY CASCADE"
         )
     yield
 

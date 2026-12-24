@@ -3,7 +3,7 @@ from typing import Literal, Optional
 from fastapi import FastAPI, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
-from app import ledger
+from app import ledger,payments
 from app.db import pool
 
 app = FastAPI(title="Payments Platform")
@@ -92,3 +92,69 @@ def get_transfer(transfer_id: int):
 @app.get("/admin/invariants")
 def invariants():
     return ledger.check_invariants()
+
+class PaymentIn(BaseModel):
+    customer_account: int
+    merchant_account: int
+    amount: int = Field(gt=0, description="amount in paise")
+
+
+class RefundIn(BaseModel):
+    amount: Optional[int] = Field(default=None, gt=0)
+
+
+def _payment_call(fn, *args):
+    try:
+        return fn(*args)
+    except payments.PaymentNotFound:
+        raise HTTPException(404, "payment not found")
+    except ledger.AccountNotFound:
+        raise HTTPException(404, "account not found")
+    except payments.InvalidTransition as e:
+        raise HTTPException(409, str(e))
+    except payments.RefundTooLarge as e:
+        raise HTTPException(422, str(e))
+    except ledger.InsufficientFunds:
+        raise HTTPException(422, "insufficient funds")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/payments", status_code=201)
+def create_payment(body: PaymentIn):
+    pid = _payment_call(
+        payments.create_payment,
+        body.customer_account, body.merchant_account, body.amount,
+    )
+    return {"payment_id": pid}
+
+
+@app.get("/payments/{payment_id}")
+def get_payment(payment_id: int):
+    return _payment_call(payments.get_payment, payment_id)
+
+
+@app.post("/payments/{payment_id}/authorize")
+def authorize_payment(payment_id: int):
+    return _payment_call(payments.authorize, payment_id)
+
+
+@app.post("/payments/{payment_id}/capture")
+def capture_payment(payment_id: int):
+    return _payment_call(payments.capture, payment_id)
+
+
+@app.post("/payments/{payment_id}/void")
+def void_payment(payment_id: int):
+    return _payment_call(payments.void, payment_id)
+
+
+@app.post("/payments/{payment_id}/refund")
+def refund_payment(payment_id: int, body: Optional[RefundIn] = None):
+    amount = body.amount if body else None
+    return _payment_call(payments.refund, payment_id, amount)
+
+
+@app.get("/admin/payment-invariants")
+def payment_invariants():
+    return payments.check_payment_invariants()

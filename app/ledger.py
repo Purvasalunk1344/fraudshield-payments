@@ -211,3 +211,31 @@ def get_transfer(transfer_id: int) -> dict:
         "id": t[0], "amount": t[1], "status": t[2], "created_at": t[3],
         "entries": [{"account_id": e[0], "amount": e[1]} for e in entries],
     }
+def move_in_tx(conn, from_id: int, to_id: int, amount: int) -> int:
+    """Move money using the caller's open transaction. Returns the transfer id."""
+    transfer_id = conn.execute(
+        "INSERT INTO transfers (amount) VALUES (%s) RETURNING id", (amount,)
+    ).fetchone()[0]
+    locked = conn.execute(
+        "SELECT id FROM accounts WHERE id = ANY(%s) ORDER BY id FOR UPDATE",
+        ([from_id, to_id],),
+    ).fetchall()
+    if len(locked) != 2:
+        raise AccountNotFound()
+    try:
+        conn.execute(
+            "UPDATE accounts SET balance = balance - %s WHERE id = %s",
+            (amount, from_id),
+        )
+    except errors.CheckViolation:
+        raise InsufficientFunds()
+    conn.execute(
+        "UPDATE accounts SET balance = balance + %s WHERE id = %s",
+        (amount, to_id),
+    )
+    conn.execute(
+        "INSERT INTO ledger_entries (transfer_id, account_id, amount) "
+        "VALUES (%s, %s, %s), (%s, %s, %s)",
+        (transfer_id, from_id, -amount, transfer_id, to_id, amount),
+    )
+    return transfer_id
