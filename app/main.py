@@ -118,42 +118,68 @@ def _payment_call(fn, *args):
         raise HTTPException(422, "insufficient funds")
     except ValueError as e:
         raise HTTPException(400, str(e))
+    except ledger.IdempotencyKeyReuse:
+        raise HTTPException(409, "idempotency key was already used with a different request")
+
+
+def _finish(response: Response, result: dict) -> dict:
+    if result.pop("replayed", False):
+        response.headers["Idempotent-Replayed"] = "true"
+    return result
 
 
 @app.post("/payments", status_code=201)
-def create_payment(body: PaymentIn):
-    pid = _payment_call(
-        payments.create_payment,
-        body.customer_account, body.merchant_account, body.amount,
+def create_payment(
+    body: PaymentIn,
+    response: Response,
+    idempotency_key: Optional[str] = Header(default=None, max_length=255),
+):
+    pid, replayed = _payment_call(
+        payments.create_payment_ex,
+        body.customer_account, body.merchant_account, body.amount, idempotency_key,
     )
+    if replayed:
+        response.status_code = 200
+        response.headers["Idempotent-Replayed"] = "true"
     return {"payment_id": pid}
 
 
-@app.get("/payments/{payment_id}")
-def get_payment(payment_id: int):
-    return _payment_call(payments.get_payment, payment_id)
-
-
 @app.post("/payments/{payment_id}/authorize")
-def authorize_payment(payment_id: int):
-    return _payment_call(payments.authorize, payment_id)
+def authorize_payment(
+    payment_id: int, response: Response,
+    idempotency_key: Optional[str] = Header(default=None, max_length=255),
+):
+    return _finish(response, _payment_call(payments.authorize, payment_id, idempotency_key))
 
 
 @app.post("/payments/{payment_id}/capture")
-def capture_payment(payment_id: int):
-    return _payment_call(payments.capture, payment_id)
+def capture_payment(
+    payment_id: int, response: Response,
+    idempotency_key: Optional[str] = Header(default=None, max_length=255),
+):
+    return _finish(response, _payment_call(payments.capture, payment_id, idempotency_key))
 
 
 @app.post("/payments/{payment_id}/void")
-def void_payment(payment_id: int):
-    return _payment_call(payments.void, payment_id)
+def void_payment(
+    payment_id: int, response: Response,
+    idempotency_key: Optional[str] = Header(default=None, max_length=255),
+):
+    return _finish(response, _payment_call(payments.void, payment_id, idempotency_key))
 
 
 @app.post("/payments/{payment_id}/refund")
-def refund_payment(payment_id: int, body: Optional[RefundIn] = None):
+def refund_payment(
+    payment_id: int, response: Response, body: Optional[RefundIn] = None,
+    idempotency_key: Optional[str] = Header(default=None, max_length=255),
+):
     amount = body.amount if body else None
-    return _payment_call(payments.refund, payment_id, amount)
+    return _finish(response, _payment_call(payments.refund, payment_id, amount, idempotency_key))
 
+
+@app.post("/admin/expire-authorizations")
+def expire_authorizations(older_than_seconds: int = Query(86400, ge=1)):
+    return {"voided_payment_ids": payments.expire_stale_authorizations(older_than_seconds)}
 
 @app.get("/admin/payment-invariants")
 def payment_invariants():

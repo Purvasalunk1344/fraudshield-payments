@@ -1,5 +1,5 @@
 from psycopg import errors
-
+import hashlib
 from app import ledger
 from app.db import pool
 
@@ -102,68 +102,106 @@ def get_payment(payment_id: int) -> dict:
         return _fetch(conn, payment_id)
 
 
-def create_payment(customer: int, merchant: int, amount: int) -> int:
+def create_payment_ex(customer: int, merchant: int, amount: int,
+                      idempotency_key: str | None = None) -> tuple[int, bool]:
+    """Returns (payment_id, replayed)."""
     if amount <= 0:
         raise ValueError("amount must be positive")
     if customer == merchant:
         raise ValueError("customer and merchant must differ")
+    fp = hashlib.sha256(f"create:{customer}:{merchant}:{amount}".encode()).hexdigest()
     with pool.connection() as conn:
         try:
-            pid = conn.execute(
-                """INSERT INTO payments (customer_account, merchant_account, amount, status)
-                   VALUES (%s, %s, %s, 'created') RETURNING id""",
-                (customer, merchant, amount),
-            ).fetchone()[0]
+            row = conn.execute(
+                """INSERT INTO payments
+                       (customer_account, merchant_account, amount, status,
+                        idempotency_key, request_hash)
+                   VALUES (%s, %s, %s, 'created', %s, %s)
+                   ON CONFLICT (idempotency_key) DO NOTHING
+                   RETURNING id""",
+                (customer, merchant, amount, idempotency_key, fp),
+            ).fetchone()
         except errors.ForeignKeyViolation:
             raise ledger.AccountNotFound()
+        if row is None:
+            existing = conn.execute(
+                "SELECT id, request_hash FROM payments WHERE idempotency_key = %s",
+                (idempotency_key,),
+            ).fetchone()
+            if existing[1] != fp:
+                raise ledger.IdempotencyKeyReuse()
+            return existing[0], True
+        pid = row[0]
         conn.execute(
             "INSERT INTO payment_events (payment_id, from_status, to_status) "
             "VALUES (%s, NULL, 'created')",
             (pid,),
         )
-    return pid
+    return pid, False
 
 
-def authorize(payment_id: int) -> dict:
+def create_payment(customer: int, merchant: int, amount: int,
+                   idempotency_key: str | None = None) -> int:
+    return create_payment_ex(customer, merchant, amount, idempotency_key)[0]
+
+
+def authorize(payment_id: int, idempotency_key: str | None = None) -> dict:
     """Reserve the customer's money. A decline is a normal outcome, not an error."""
+    fp = _op_fingerprint("authorize")
     with pool.connection() as conn:
         p = _lock_payment(conn, payment_id)
+        if _already_done(conn, payment_id, idempotency_key, fp):
+            return _result(conn, payment_id, True)
         _require(p, "authorized")
         holds = _holds_account(conn)
         try:
             with conn.transaction():  # savepoint: undo only the money move on failure
                 tid = ledger.move_in_tx(conn, p["customer"], holds, p["amount"])
         except ledger.InsufficientFunds:
-            _set_status(conn, p, "failed")   # record the decline and commit it
-            return _fetch(conn, payment_id)
+            _set_status(conn, p, "failed")
+            _remember(conn, payment_id, idempotency_key, "authorize", fp)
+            return _result(conn, payment_id, False)
         _set_status(conn, p, "authorized", tid)
-        return _fetch(conn, payment_id)
+        _remember(conn, payment_id, idempotency_key, "authorize", fp, tid)
+        return _result(conn, payment_id, False)
 
 
-def capture(payment_id: int) -> dict:
+def capture(payment_id: int, idempotency_key: str | None = None) -> dict:
+    fp = _op_fingerprint("capture")
     with pool.connection() as conn:
         p = _lock_payment(conn, payment_id)
+        if _already_done(conn, payment_id, idempotency_key, fp):
+            return _result(conn, payment_id, True)
         _require(p, "captured")
         holds = _holds_account(conn)
         tid = ledger.move_in_tx(conn, holds, p["merchant"], p["amount"])
         _set_status(conn, p, "captured", tid)
-        return _fetch(conn, payment_id)
+        _remember(conn, payment_id, idempotency_key, "capture", fp, tid)
+        return _result(conn, payment_id, False)
 
 
-def void(payment_id: int) -> dict:
+def void(payment_id: int, idempotency_key: str | None = None) -> dict:
+    fp = _op_fingerprint("void")
     with pool.connection() as conn:
         p = _lock_payment(conn, payment_id)
+        if _already_done(conn, payment_id, idempotency_key, fp):
+            return _result(conn, payment_id, True)
         _require(p, "voided")
         holds = _holds_account(conn)
         tid = ledger.move_in_tx(conn, holds, p["customer"], p["amount"])
         _set_status(conn, p, "voided", tid)
-        return _fetch(conn, payment_id)
+        _remember(conn, payment_id, idempotency_key, "void", fp, tid)
+        return _result(conn, payment_id, False)
 
 
-def refund(payment_id: int, amount: int | None = None) -> dict:
+def refund(payment_id: int, amount: int | None = None,
+           idempotency_key: str | None = None) -> dict:
     """Refund `amount` paise (default: everything still refundable)."""
+    fp = _op_fingerprint("refund", amount)
     with pool.connection() as conn:
         p = _lock_payment(conn, payment_id)
+        if _already_done(conn, payment_id, idempotency_key, fp):
+            return _result(conn, payment_id, True)
         remaining = p["amount"] - p["refunded"]
         amt = remaining if amount is None else amount
         if p["status"] not in ("captured", "partially_refunded"):
@@ -174,9 +212,9 @@ def refund(payment_id: int, amount: int | None = None) -> dict:
         new_status = "refunded" if new_total == p["amount"] else "partially_refunded"
         tid = ledger.move_in_tx(conn, p["merchant"], p["customer"], amt)
         _set_status(conn, p, new_status, tid, refunded=new_total)
-        return _fetch(conn, payment_id)
-
-
+        _remember(conn, payment_id, idempotency_key, "refund", fp, tid)
+        return _result(conn, payment_id, False)
+    
 def check_payment_invariants() -> dict:
     """Money waiting in Holds must equal the total of payments in 'authorized'."""
     with pool.connection() as conn:
@@ -188,3 +226,59 @@ def check_payment_invariants() -> dict:
         ).fetchone()[0]
     return {"holds_balance": int(held), "authorized_total": int(authorized),
             "ok": int(held) == int(authorized)}
+
+def _op_fingerprint(action: str, amount: int | None = None) -> str:
+    """A short summary of 'what was asked', used to catch a key reused for something else."""
+    return hashlib.sha256(f"{action}:{amount}".encode()).hexdigest()
+
+
+def _already_done(conn, payment_id: int, key: str | None, fp: str) -> bool:
+    """Call only while holding the payment lock. True = this exact request was done before."""
+    if key is None:
+        return False
+    row = conn.execute(
+        "SELECT request_hash FROM payment_operations "
+        "WHERE payment_id = %s AND idempotency_key = %s",
+        (payment_id, key),
+    ).fetchone()
+    if row is None:
+        return False
+    if row[0] != fp:
+        raise ledger.IdempotencyKeyReuse()
+    return True
+
+
+def _remember(conn, payment_id: int, key: str | None, action: str, fp: str, transfer_id=None):
+    if key is None:
+        return
+    conn.execute(
+        "INSERT INTO payment_operations "
+        "(payment_id, idempotency_key, action, request_hash, transfer_id) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        (payment_id, key, action, fp, transfer_id),
+    )
+
+
+def _result(conn, payment_id: int, replayed: bool) -> dict:
+    out = _fetch(conn, payment_id)
+    out["replayed"] = replayed
+    return out
+
+def expire_stale_authorizations(older_than_seconds: int) -> list[int]:
+    """Release money reserved for too long. Returns the ids that were voided."""
+    with pool.connection() as conn:
+        ids = [r[0] for r in conn.execute(
+            """SELECT id FROM payments
+               WHERE status = 'authorized'
+                 AND updated_at < now() - make_interval(secs => %s::float8)
+               ORDER BY id""",
+            (older_than_seconds,),
+        ).fetchall()]
+    expired = []
+    for pid in ids:
+        try:
+            void(pid)          # each void is its own transaction and takes the payment lock
+            expired.append(pid)
+        except InvalidTransition:
+            pass               # someone captured or voided it meanwhile: leave it alone
+    return expired
